@@ -205,14 +205,16 @@ impl Realm {
             });
         }
 
-        if hdr.file_format_version() != (9, 9) {
-            return Err(RealmFileError::Unsupported {
-                reason: format!(
-                    "Unsupported Realm format version ({}.{}, supported: 9.9)",
-                    hdr.file_format_version().0,
-                    hdr.file_format_version().1,
-                ),
-            });
+        match hdr.file_format_version() {
+            (9, 9) | (24, 24) => {}
+            version => {
+                return Err(RealmFileError::Unsupported {
+                    reason: format!(
+                        "Unsupported Realm format version ({}.{}, supported: 9.9 and 24.24)",
+                        version.0, version.1,
+                    ),
+                });
+            }
         }
 
         Ok(Realm { mmap, hdr })
@@ -240,6 +242,12 @@ impl Realm {
         self.hdr.current_top_ref()
     }
 
+    /// Whether this file uses one of the modern file formats (24), where
+    /// tables store their rows in cluster trees.
+    pub(crate) fn is_modern(&self) -> bool {
+        self.hdr.file_format_version() == (24, 24)
+    }
+
     /// Create a reference to the [`Group`] in this Realm database. The
     /// [`Group`] is the main entrypoint for interacting with the tables.
     pub fn into_group(self) -> crate::RealmResult<Group> {
@@ -247,7 +255,7 @@ impl Realm {
         let realm = Arc::new(self);
         let array = Array::from_ref(Arc::clone(&realm), ref_)?;
 
-        Group::build(array)
+        Group::build(array, realm)
     }
 }
 

@@ -1,11 +1,12 @@
-use tracing::{instrument, warn};
+use tracing::instrument;
 
-use crate::array::{Array, ArrayStringShort};
+use crate::array::{Array, IntegerArray};
+use crate::cluster::ClusterTable;
 use crate::error::TableError;
+use crate::realm::Realm;
 use crate::table::Table;
-use crate::traits::ArrayLike;
 
-/// The group is the central root of a Realm database. It contains all the
+/// The group is the central root of a Realm database. It contains all of the
 /// tables and their names.
 ///
 /// The main way to interact with the Realm database, is by opening the
@@ -24,24 +25,50 @@ use crate::traits::ArrayLike;
 /// ```
 #[derive(Debug)]
 pub struct Group {
-    tables_array: Array,
     table_names: Vec<String>,
+    inner: GroupInner,
+}
+
+#[derive(Debug)]
+enum GroupInner {
+    /// The pre-cluster file formats: the group top array directly refs the
+    /// table name and table ref arrays.
+    Legacy {
+        tables_array: Array,
+    },
+    /// The modern (24) file formats: tables are cluster trees, and shared
+    /// bookkeeping resolves links between them.
+    Modern {
+        shared: std::sync::Arc<crate::cluster::GroupSharedInfo>,
+    },
 }
 
 impl Group {
     #[instrument(level = "debug")]
-    pub(crate) fn build(array: Array) -> crate::RealmResult<Self> {
-        let table_names = {
-            let array: ArrayStringShort = array.get_node(0)?.unwrap();
-            array.get_all()?
+    pub(crate) fn build(array: Array, realm: std::sync::Arc<Realm>) -> crate::RealmResult<Self> {
+        use crate::traits::ArrayLike;
+
+        let table_names: Vec<String> = {
+            let array: crate::array::ArrayStringShort = array.get_node(0)?.unwrap();
+            <crate::array::ArrayStringShort as ArrayLike<Option<String>>>::get_all(&array)?
+                .into_iter()
+                .map(|name| name.unwrap_or_default())
+                .collect()
         };
 
-        let tables_array = array.get_node(1)?.unwrap();
+        let inner = if realm.is_modern() {
+            let refs: Vec<u64> = {
+                let tables_array: IntegerArray = array.get_node(1)?.unwrap();
+                tables_array.get_all()?
+            };
+            let shared = ClusterTable::build_shared_info(realm, &refs)?;
+            GroupInner::Modern { shared }
+        } else {
+            let tables_array = array.get_node(1)?.unwrap();
+            GroupInner::Legacy { tables_array }
+        };
 
-        Ok(Self {
-            tables_array,
-            table_names,
-        })
+        Ok(Self { table_names, inner })
     }
 }
 
@@ -51,9 +78,21 @@ impl Group {
     /// Panics if the table number is out of bounds.
     #[instrument(level = "debug", skip(self), fields(table_names = ?self.table_names))]
     pub fn get_table(&self, table_number: usize) -> crate::TableResult<Table> {
-        let table_array = self.tables_array.get_node(table_number)?.unwrap();
+        if table_number >= self.table_names.len() {
+            return Err(TableError::TableNotFound {
+                name: format!("<table {table_number}>"),
+            });
+        }
 
-        let table = Table::build(table_array, table_number)?;
+        let table = match &self.inner {
+            GroupInner::Legacy { tables_array } => {
+                let table_array = tables_array.get_node(table_number)?.unwrap();
+                Table::build_legacy(table_array, table_number)?
+            }
+            GroupInner::Modern { shared } => {
+                Table::build_modern(std::sync::Arc::clone(shared), table_number)
+            }
+        };
 
         Ok(table)
     }

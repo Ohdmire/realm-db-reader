@@ -1,6 +1,6 @@
 [package]
 name = "realm-db-reader"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["Maarten Staa"]
 edition = "2024"
 description = "A Rust library for reading Realm database files"

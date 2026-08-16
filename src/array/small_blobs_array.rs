@@ -46,12 +46,13 @@ impl ArrayLike<Option<Vec<u8>>> for SmallBlobsArray {
     #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<Option<Vec<u8>>> {
         if let Some(null_array) = &self.null {
+            // In the nulls array, 1 means null and 0 means a value.
             let is_null = null_array.get(index);
             assert!(
                 is_null == 0 || is_null == 1,
                 "Invalid null value: {is_null}"
             );
-            if is_null == 0 {
+            if is_null == 1 {
                 return Ok(None);
             }
         }
@@ -64,8 +65,8 @@ impl ArrayLike<Option<Vec<u8>>> for SmallBlobsArray {
         let end = self.lengths.get(index) as usize;
 
         assert!(
-            end > begin,
-            "Invalid blob length: end ({end}) <= begin ({begin})"
+            end >= begin,
+            "Invalid blob length: end ({end}) < begin ({begin})"
         );
 
         assert!(
@@ -90,7 +91,7 @@ impl ArrayLike<Option<Vec<u8>>> for SmallBlobsArray {
 
     fn is_null(&self, index: usize) -> crate::RealmResult<bool> {
         if let Some(nulls) = &self.null {
-            Ok(nulls.get(index) == 0)
+            Ok(nulls.get(index) == 1)
         } else {
             Ok(false)
         }
@@ -124,7 +125,7 @@ impl ArrayLike<Option<String>> for SmallBlobsArray {
 
     fn is_null(&self, index: usize) -> crate::RealmResult<bool> {
         if let Some(nulls) = &self.null {
-            Ok(nulls.get(index) == 0)
+            Ok(nulls.get(index) == 1)
         } else {
             Ok(false)
         }
@@ -155,7 +156,7 @@ impl ArrayLike<String> for SmallBlobsArray {
 
     fn is_null(&self, index: usize) -> crate::RealmResult<bool> {
         if let Some(nulls) = &self.null {
-            Ok(nulls.get(index) == 0)
+            Ok(nulls.get(index) == 1)
         } else {
             Ok(false)
         }

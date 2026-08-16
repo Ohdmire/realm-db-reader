@@ -2,10 +2,13 @@
 //! [Realm](https://github.com/realm/realm-swift?tab=readme-ov-file#about-realm-database)
 //! database files in Rust.
 //!
-//! Note that not all features, and in particular all column types, are
-//! supported. But for the cases where you only need to _read_ data from a Realm
-//! file in Rust, within the current limitations of this library, it may be a
-//! more ergonomic alternative than interacting with the [C++
+//! Both the legacy file format (9.9) and the modern cluster-based file
+//! format (24, as written by realm-core v12 and later, including the C++,
+//! Kotlin, and Swift SDKs) are supported. Note that not all features, and in
+//! particular all column types, are supported. But for the cases where you
+//! only need to _read_ data from a Realm file in Rust, within the current
+//! limitations of this library, it may be a more ergonomic alternative than
+//! interacting with the [C++
 //! SDK](https://github.com/realm/realm-cpp).
 //!
 //! # Loading a Realm file
@@ -84,6 +87,7 @@
 //! Check [the macro documentation](realm_model) for more details.
 
 mod array;
+mod cluster;
 mod column;
 mod error;
 mod group;

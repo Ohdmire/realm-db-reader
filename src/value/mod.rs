@@ -68,6 +68,16 @@ pub enum Value {
     /// into your model classes.
     BackLink(Backlink),
 
+    /// A Realm UUID value (128 bits, stored in byte order).
+    Uuid([u8; 16]),
+
+    /// A Realm ObjectId value (96 bits, stored in byte order).
+    ObjectId([u8; 12]),
+
+    /// A list of values from a modern list column that does not hold links.
+    /// Link lists are represented as [`Value::LinkList`] instead.
+    List(Vec<Value>),
+
     /// A null value.
     None,
 }
