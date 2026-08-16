@@ -70,18 +70,18 @@ The `width_scheme` can have the following values:
 | 1     | Number of bytes    | `width * size`               |
 | 2     | Ignored            | `width`                      |
 
-The value of `width` is essentialy `1 << width_ndx`:
+The value of `width` is `(1 << width_ndx) >> 1`:
 
 | `width_ndx` | `width` |
 | ----------- | ------- |
-| 0           | 1       |
-| 1           | 2       |
-| 2           | 4       |
-| 3           | 8       |
-| 4           | 16      |
-| 5           | 32      |
-| 6           | 64      |
-| 7           | 128     |
+| 0           | 0       |
+| 1           | 1       |
+| 2           | 2       |
+| 3           | 4       |
+| 4           | 8       |
+| 5           | 16      |
+| 6           | 32      |
+| 7           | 64      |
 
 ### Node payload
 
@@ -236,3 +236,96 @@ impl SmallBlobArray {
     }
 }
 ```
+
+## Modern file formats (11 through 24)
+
+Starting with realm-core v6, tables no longer store their data in per-column
+B+Trees addressed by row number. Instead, every table is a _cluster tree_ keyed
+by object key, and columns are slots in the cluster leaves. The reader in this
+package implements format `24`, as written by realm-core v12 and later. The
+layout below follows the realm-core v14 sources.
+
+Sign bits deserve a note: in bits-packed integer arrays, widths of 1, 2, and
+4 bits are read as _unsigned_, while widths of 8, 16, 32, and 64 bits are
+sign-extended. A width of 0 means every element is zero.
+
+### Group top array
+
+The top ref from the file header points at an array with the following slots:
+
+| Slot | Content                                                |
+| ---- | ------------------------------------------------------ |
+| 0    | Ref to the table names (short string array)            |
+| 1    | Ref to the table refs (integer array)                  |
+| 2    | File size (tagged)                                     |
+| 3-11 | Free lists, version, history type/ref, sync file id    |
+
+Refs in slot 1 are tagged with the least significant bit: even values are
+8-byte-aligned node offsets, odd values are integers shifted left by one.
+
+### Table top array
+
+Each table's top array has 14 slots:
+
+| Slot | Content                                                       |
+| ---- | ------------------------------------------------------------- |
+| 0    | Ref to the spec                                               |
+| 2    | Ref to the cluster tree root                                  |
+| 3    | The table key (tagged)                                        |
+| 4    | Ref to the search indexes                                     |
+| 7    | Ref to the opposite-table array (see links, below)            |
+| 8    | Ref to the opposite-column array                              |
+
+### Spec
+
+The spec is an array with the column types in slot 0, names in slot 1,
+attributes in slot 2, and the _column keys_ in slot 5. All arrays are indexed
+by spec position. Column keys drive the cluster layout: bits 0-15 hold the
+column's slot index, bits 16-21 its type, and bits 22-29 its attributes
+(`1` indexed, `16` nullable, `32` list, `64` dictionary, `128` set).
+
+Types follow realm-core's `ColType`: `Int=0`, `Bool=1`, `String=2`,
+`Binary=4`, `Mixed=6`, `Timestamp=8`, `Float=9`, `Double=10`, `Decimal=11`,
+`Link=12`, `BackLink=14`, `ObjectId=15`, `TypedLink=16`, `UUID=17`.
+
+A column key of zero is valid (core's own tables, such as `metadata`, use it);
+it addresses slot 0, with the type and attributes taken from the spec arrays.
+
+### Cluster tree
+
+Inner nodes hold the key offsets array (or a tagged sub-tree depth in the
+compact form) in slot 0, the sub-tree depth (tagged) in slot 1, the
+sub-tree size (tagged) in slot 2, and child refs from slot 3 on. Leaf nodes
+hold either a ref to an unsigned key array in slot 0, or a tagged count for
+the compact form. In the compact form the keys are implicit
+(`offset..offset+n`), but the column slots below are still present and must
+be read: "compact" refers only to the keys.
+
+Following slot 0, each column occupies the slot addressed by its column key
+index + 1. A zero (absent) slot means every value in the leaf is the column's
+default. Otherwise the slot holds a ref to a typed value array:
+
+| Type      | Storage                                                                |
+| --------- | ---------------------------------------------------------------------- |
+| Int       | Integer array; nullable columns store a null sentinel in slot 0        |
+| Bool      | Integer array; `3` means null in nullable columns                      |
+| String    | Short string array, or blobs (context flag: small vs. big)             |
+| Timestamp | `[seconds (nullable ints), nanoseconds]`                                |
+| Link      | Integer array storing the target key + 1, with `0` meaning null        |
+| UUID/OId  | Blocks of 8 elements, each block starting with a byte of null markers   |
+| Mixed     | Composite integer array in slot 0, payload arrays in slots 1-4         |
+
+### Links and lists
+
+A link column's target table is not stored in the spec. Instead, the table's
+own opposite-table array (table top slot 7) holds the target table's key at
+the link column's slot index. Object keys are resolved to row numbers by
+walking the target table's cluster tree in key order.
+
+List collections are stored in two levels: the cluster leaf slot refs an
+`ArrayRef` with one entry per object (zero means an empty list), and each
+entry refs the root of a classic B+Tree holding the elements. Inner nodes of
+those trees hold an offsets entry in slot 0, child refs in slots 1 through
+`size - 2`, and a tagged total size in the last slot. Unlike cluster leaves,
+`BPlusTree<ObjKey>` link lists store the keys _unadjusted_, with `-1` as
+null.

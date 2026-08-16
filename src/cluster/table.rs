@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::instrument;
 
 use crate::array::{Array, RealmRef};
-use crate::cluster::{GroupSharedInfo, LeafInfo, Spec, SpecColumn, TableSharedInfo, collect_leaves};
+use crate::cluster::{GroupSharedInfo, LeavesData, LeafInfo, Spec, SpecColumn, TableSharedInfo};
 use crate::column::Column;
 use crate::realm::Realm;
 use crate::traits::Node;
@@ -17,15 +17,6 @@ use crate::value::Value;
 pub(crate) struct ClusterTable {
     shared: Arc<GroupSharedInfo>,
     table_number: usize,
-}
-
-/// Bookkeeping for one table: the cluster leaves, with the row range covered
-/// by each leaf.
-#[derive(Debug)]
-struct Leaves {
-    leaves: Vec<LeafInfo>,
-    offsets: Vec<usize>,
-    total_rows: usize,
 }
 
 impl ClusterTable {
@@ -71,6 +62,7 @@ impl ClusterTable {
                 cluster_root,
                 spec,
                 link_targets: Default::default(),
+                leaves: Default::default(),
                 row_keys: Default::default(),
                 key_rows: Default::default(),
             });
@@ -112,22 +104,17 @@ impl ClusterTable {
         &self.shared.tables[self.table_number]
     }
 
-    fn leaves(&self) -> crate::RealmResult<Leaves> {
-        let leaves = collect_leaves(&self.shared.realm, self.info().cluster_root)?;
-        let mut offsets = Vec::with_capacity(leaves.len());
-        let mut total = 0;
-        for leaf in &leaves {
-            offsets.push(total);
-            total += leaf.rows;
-        }
-        Ok(Leaves {
-            leaves,
-            offsets,
-            total_rows: total,
-        })
+    /// Get the cached cluster leaves of this table, walking the cluster tree
+    /// only on the first access.
+    fn leaves(&self) -> crate::RealmResult<Arc<LeavesData>> {
+        self.info().leaves_data(&self.shared.realm)
     }
 
-    fn locate<'a>(&self, leaves: &'a Leaves, row: usize) -> crate::RealmResult<(&'a LeafInfo, usize)> {
+    fn locate<'a>(
+        &self,
+        leaves: &'a LeavesData,
+        row: usize,
+    ) -> crate::RealmResult<(&'a LeafInfo, usize)> {
         let position = leaves
             .offsets
             .partition_point(|&offset| offset <= row)
@@ -166,12 +153,16 @@ impl ClusterTable {
         let leaves = self.leaves()?;
         let (leaf, index) = self.locate(&leaves, row_number)?;
 
+        // Parse the leaf node once for the whole row, instead of once per
+        // column value.
+        let leaf_array = Array::from_ref(Arc::clone(&self.shared.realm), leaf.ref_)?;
+
         let mut values = Vec::new();
         for column in self.value_columns() {
             values.push(crate::cluster::value::decode_value(
                 &self.shared,
                 self.table_number,
-                leaf,
+                &leaf_array,
                 column,
                 index,
             )?);
@@ -208,6 +199,7 @@ impl Column for ClusterColumn {
     fn get(&self, index: usize) -> crate::RealmResult<Value> {
         let leaves = self.table.leaves()?;
         let (leaf, leaf_index) = self.table.locate(&leaves, index)?;
+        let leaf_array = Array::from_ref(Arc::clone(&self.table.shared.realm), leaf.ref_)?;
 
         let slot = self.slot;
         let column = self
@@ -222,7 +214,7 @@ impl Column for ClusterColumn {
         crate::cluster::value::decode_value(
             &self.table.shared,
             self.table.table_number,
-            leaf,
+            &leaf_array,
             column,
             leaf_index,
         )

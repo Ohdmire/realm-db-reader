@@ -6,16 +6,22 @@ Realm database. For usage and examples, please check the
 
 ## Supported
 
-This library supports reading `.realm` files of version `9.9`, which are not
-encrypted. Support for other versions _may_ be added in the future.
+This library supports reading `.realm` files of file format `9.9` (the
+pre-cluster format written by older Realm core versions) and `24` (the
+modern cluster-based format written by realm-core v12 and later, including
+the C++, Kotlin, and Swift SDKs). Files must not be encrypted.
 
 In specific, you can:
 
 - Open a Realm file
 - List and open tables in the database
 - Read rows in those tables
-- Find rows by a known value for indexed columns
+- Find rows by a known value for indexed columns (file format `9.9` only)
 - Easily convert rows to a native Rust struct
+
+The modern format reader has been cross-validated against realm-core v14
+itself: every table, row, and value of a real-world 34k-row database reads
+back identically to the official implementation.
 
 ## Shortcomings
 
@@ -24,12 +30,12 @@ handling encryption, this library does not support:
 
 - Creating or writing Realm databases
 - Tables with columns of the following types:
-  - Enums
-  - Binary
-  - Mixed
-  - Old datetime (the new datetime column type is supported)
-  - Decimal
+  - Enums (`9.9`), Decimal128 (`24`)
+  - Mixed values are partially supported in the modern format reader (ints,
+    bools, strings, binaries, timestamps, and floats)
 - Finding _multiple_ rows by a known value for indexed columns
+- Searching indexed columns in the modern file formats (the data itself reads
+  fine; only the index-based lookup is unsupported)
 
 ## License
 

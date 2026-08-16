@@ -166,6 +166,10 @@ impl Table {
     /// Note that if there are multiple rows with the same value, this function
     /// will return the first one.
     ///
+    /// This is only supported for file format `9.9`. For the modern file
+    /// formats (`24`) an error is returned; the column data itself can still
+    /// be read with [`get_row`](Self::get_row).
+    ///
     /// Returns an error if there is no column with the given name or if the column is not indexed.
     ///
     /// Returns `None` if the value is not found in the indexed column.

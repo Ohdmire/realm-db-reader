@@ -9,25 +9,20 @@ use std::sync::Arc;
 use chrono::TimeZone;
 
 use crate::array::{Array, RealmRef};
-use crate::cluster::{GroupSharedInfo, LeafInfo, column_types, spec::SpecColumn};
+use crate::cluster::{GroupSharedInfo, column_types, spec::SpecColumn};
 use crate::realm::Realm;
 use crate::traits::Node;
 use crate::utils::read_array_value;
 use crate::value::{Link, Value};
 
-/// Read the raw ref stored for a column in a leaf, or `None` when the slot is
-/// absent or zero (all-default).
-fn column_ref(
-    realm: &Arc<Realm>,
-    leaf: &LeafInfo,
-    col_key_index: usize,
-) -> crate::RealmResult<Option<RealmRef>> {
-    let leaf_array = Array::from_ref(Arc::clone(realm), leaf.ref_)?;
+/// Read the raw ref stored for a column in a (parsed) leaf array, or `None`
+/// when the slot is absent or zero (all-default).
+fn column_ref(leaf_array: &Array, col_key_index: usize) -> Option<RealmRef> {
     let slot = col_key_index + 1;
     if slot >= leaf_array.size() {
-        return Ok(None);
+        return None;
     }
-    Ok(leaf_array.get_ref(slot))
+    leaf_array.get_ref(slot)
 }
 
 /// The default value for a column, used when its leaf slot is absent or zero,
@@ -52,18 +47,19 @@ fn default_value(column: &SpecColumn) -> Value {
     }
 }
 
-/// Decode the value of a column for the object at `index` within `leaf`.
+/// Decode the value of a column for the object at `index` within `leaf_array`
+/// (the parsed cluster leaf).
 ///
 /// Note that a leaf in the compact form still carries column slots; only its
 /// object keys are implicit.
 pub(crate) fn decode_value(
     shared: &Arc<GroupSharedInfo>,
     table_number: usize,
-    leaf: &LeafInfo,
+    leaf_array: &Array,
     column: &SpecColumn,
     index: usize,
 ) -> crate::RealmResult<Value> {
-    let Some(ref_) = column_ref(&shared.realm, leaf, column.col_key.index())? else {
+    let Some(ref_) = column_ref(leaf_array, column.col_key.index()) else {
         return Ok(default_value(column));
     };
 

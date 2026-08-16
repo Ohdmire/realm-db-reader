@@ -190,6 +190,16 @@ fn walk_node(
     Ok(())
 }
 
+/// A table's cluster leaves in row order, with the row offset covered by each
+/// leaf. Built once per table and cached in [`TableSharedInfo`].
+#[derive(Debug)]
+pub(crate) struct LeavesData {
+    pub(crate) leaves: Vec<LeafInfo>,
+    /// Row number of the first row of each leaf.
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) total_rows: usize,
+}
+
 /// Information about a table, shared between all [`ClusterTable`] instances of
 /// a group so that links and link lists can be resolved to row numbers.
 #[derive(Debug)]
@@ -208,6 +218,9 @@ pub(crate) struct TableSharedInfo {
     /// Cluster slot index of link columns, mapped to the table number of the
     /// link target. Derived from the opposite-table array (table top slot 7).
     pub(crate) link_targets: HashMap<usize, usize>,
+    /// The cluster leaves, built on first use. Without this cache, every row
+    /// access would re-walk the entire cluster tree.
+    pub(crate) leaves: OnceLock<Arc<LeavesData>>,
     /// Object keys in row order, built on first use.
     pub(crate) row_keys: OnceLock<Arc<Vec<i64>>>,
     /// Reverse of [`Self::row_keys`], built on first use.
@@ -215,13 +228,38 @@ pub(crate) struct TableSharedInfo {
 }
 
 impl TableSharedInfo {
+    /// Get (or build) the cached cluster leaves for this table.
+    pub(crate) fn leaves_data(
+        &self,
+        realm: &Arc<Realm>,
+    ) -> crate::RealmResult<Arc<LeavesData>> {
+        if let Some(data) = self.leaves.get() {
+            return Ok(Arc::clone(data));
+        }
+
+        let leaves = collect_leaves(realm, self.cluster_root)?;
+        let mut offsets = Vec::with_capacity(leaves.len());
+        let mut total = 0;
+        for leaf in &leaves {
+            offsets.push(total);
+            total += leaf.rows;
+        }
+        let data = Arc::new(LeavesData {
+            leaves,
+            offsets,
+            total_rows: total,
+        });
+        _ = self.leaves.set(Arc::clone(&data));
+        Ok(data)
+    }
+
     pub(crate) fn keys(&self, realm: &Arc<Realm>) -> crate::RealmResult<Arc<Vec<i64>>> {
         if let Some(keys) = self.row_keys.get() {
             return Ok(Arc::clone(keys));
         }
 
         let mut keys = Vec::new();
-        for leaf in collect_leaves(realm, self.cluster_root)? {
+        for leaf in &self.leaves_data(realm)?.leaves {
             if let Some(count) = leaf.compact {
                 keys.extend((0..count as i64).map(|i| leaf.offset as i64 + i));
                 continue;

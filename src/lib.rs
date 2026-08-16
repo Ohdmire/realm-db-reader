@@ -46,7 +46,10 @@
 //! ```
 //!
 //! As mentioned, if the table you're interacting with has an indexed column,
-//! you can find a row by a known value:
+//! you can find a row by a known value. Note that this requires file format
+//! `9.9`; for the modern file formats (`24`) the index-based lookup is not
+//! supported, and the data should be read with
+//! [`get_row`](Table::get_row) instead.
 //!
 //! ```no_run
 //! # use realm_db_reader::{Group, Realm};
