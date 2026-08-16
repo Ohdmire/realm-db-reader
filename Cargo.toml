@@ -1,10 +1,10 @@
 [package]
 name = "realm-db-reader"
 version = "0.3.0"
-authors = ["Maarten Staa"]
+authors = ["Maarten Staa, ATRI1024"]
 edition = "2024"
 description = "A Rust library for reading Realm database files"
-repository = "https://github.com/maartenstaa/realm-db-reader"
+repository = "https://github.com/Ohdmire/realm-db-reader"
 license = "MIT"
 
 [dependencies]
