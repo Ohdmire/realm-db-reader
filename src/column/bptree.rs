@@ -1,7 +1,5 @@
 use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 
-use tracing::instrument;
-
 use crate::array::{Array, RealmRef};
 use crate::column::ColumnType;
 use crate::realm::Realm;
@@ -47,7 +45,6 @@ impl<T: ColumnType> NodeWithContext<T::LeafContext> for BpTree<T> {
 }
 
 impl<T: ColumnType> BpTree<T> {
-    #[instrument(level = "debug")]
     pub(crate) fn get(&self, index: usize) -> crate::RealmResult<T::Value> {
         if self.root_is_leaf() {
             return self.root_as_leaf.get(index);
@@ -62,7 +59,6 @@ impl<T: ColumnType> BpTree<T> {
         )
     }
 
-    #[instrument(level = "debug")]
     pub(crate) fn is_null(&self, index: usize) -> crate::RealmResult<bool> {
         if self.root_is_leaf() {
             let leaf = T::LeafType::from_ref_with_context(
@@ -84,7 +80,6 @@ impl<T: ColumnType> BpTree<T> {
         leaf.is_null(index_in_leaf)
     }
 
-    #[instrument(level = "debug")]
     pub(crate) fn count(&self) -> crate::RealmResult<usize> {
         Ok(if self.root_is_leaf() {
             self.root_as_leaf.size()
@@ -95,12 +90,12 @@ impl<T: ColumnType> BpTree<T> {
 }
 
 impl<T: ColumnType> BpTree<T> {
-    #[instrument(level = "debug")]
+    #[inline]
     fn root_is_leaf(&self) -> bool {
         !self.root.node.header.is_inner_bptree()
     }
 
-    #[instrument(level = "debug")]
+    #[inline]
     fn root_as_node<'a>(&'a self) -> BpTreeNode<'a> {
         assert!(!self.root_is_leaf(), "Root is not a B+Tree node");
 

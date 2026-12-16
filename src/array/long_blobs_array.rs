@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use tracing::{instrument, warn};
+use tracing::warn;
 
 use crate::array::{Array, RealmRef};
 use crate::realm::{Realm, RealmNode};
@@ -14,7 +14,6 @@ pub(crate) struct LongBlobsArray {
 }
 
 impl NodeWithContext<()> for LongBlobsArray {
-    #[instrument(level = "debug")]
     fn from_ref_with_context(realm: Arc<Realm>, ref_: RealmRef, _: ()) -> crate::RealmResult<Self>
     where
         Self: Sized,
@@ -65,7 +64,6 @@ impl LongBlobsArray {
 }
 
 impl ArrayLike<Option<Vec<u8>>> for LongBlobsArray {
-    #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<Option<Vec<u8>>> {
         let Some(ref_) = self.array.get_ref(index) else {
             warn!("get: index={index} returned NULL");

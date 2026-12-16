@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use tracing::instrument;
 
-use crate::array::{Array, RealmRef};
-use crate::cluster::{GroupSharedInfo, LeavesData, LeafInfo, Spec, SpecColumn, TableSharedInfo};
+use crate::array::RealmRef;
+use crate::cluster::value::LeafColumnDecoder;
+use crate::cluster::{GroupSharedInfo, LeafInfo, LeavesData, Spec, SpecColumn, TableSharedInfo};
 use crate::column::Column;
-use crate::realm::Realm;
-use crate::traits::Node;
+use crate::realm::{NodeView, Realm};
+use crate::table::row::{Row, RowSchema};
 use crate::value::Value;
 
 /// A table in a Realm database using one of the modern file formats, where
@@ -30,12 +31,13 @@ impl ClusterTable {
         realm: Arc<Realm>,
         table_refs: &[u64],
     ) -> crate::RealmResult<Arc<GroupSharedInfo>> {
+        let mmap = realm.bytes();
         let mut tables = Vec::with_capacity(table_refs.len());
-        let mut table_keys = std::collections::HashMap::new();
+        let mut table_keys = std::collections::HashMap::with_capacity(table_refs.len());
 
         for (table_number, raw_ref) in table_refs.iter().enumerate() {
             let top_ref = RealmRef::new(*raw_ref as usize);
-            let top = Array::from_ref(Arc::clone(&realm), top_ref)?;
+            let top = NodeView::from_ref(mmap, top_ref)?;
 
             let spec_ref = top
                 .get_ref(0)
@@ -54,6 +56,18 @@ impl ClusterTable {
             };
 
             let spec = Spec::parse(Arc::clone(&realm), spec_ref)?;
+            let value_columns: Vec<SpecColumn> = spec
+                .columns
+                .iter()
+                .filter(|c| c.col_key.column_type() != crate::cluster::column_types::BACKLINK)
+                .cloned()
+                .collect();
+            let row_schema = Arc::new(RowSchema::new(
+                value_columns
+                    .iter()
+                    .map(|c| c.name.clone().unwrap_or_default())
+                    .collect(),
+            ));
 
             tables.push(TableSharedInfo {
                 table_number,
@@ -61,27 +75,39 @@ impl ClusterTable {
                 top_ref,
                 cluster_root,
                 spec,
-                link_targets: Default::default(),
+                value_columns,
+                row_schema,
                 leaves: Default::default(),
-                row_keys: Default::default(),
-                key_rows: Default::default(),
+                key_index: Default::default(),
             });
             table_keys.insert(table_key, table_number);
         }
 
-        // Resolve link targets: the opposite-table array (slot 7) of a table
-        // holds the target table's key at the link column's slot index.
+        // Resolve link targets once and store them directly on SpecColumn.
         for table in &mut tables {
-            let top = Array::from_ref(Arc::clone(&realm), table.top_ref)?;
+            let top = NodeView::from_ref(mmap, table.top_ref)?;
             let Some(opposite_ref) = top.get_ref(7) else {
                 continue;
             };
-            let opposite = Array::from_ref(Arc::clone(&realm), opposite_ref)?;
+            let opposite = NodeView::from_ref(mmap, opposite_ref)?;
+            let opp_size = opposite.size();
 
-            for slot in 0..opposite.size() {
-                let target_key = opposite.get(slot) as u32;
-                if let Some(&target_number) = table_keys.get(&target_key) {
-                    table.link_targets.insert(slot, target_number);
+            for col in &mut table.spec.columns {
+                let slot = col.col_key.index();
+                if slot < opp_size {
+                    let target_key = opposite.get(slot) as u32;
+                    if let Some(&target_number) = table_keys.get(&target_key) {
+                        col.link_target = Some(target_number);
+                    }
+                }
+            }
+            for col in &mut table.value_columns {
+                let slot = col.col_key.index();
+                if slot < opp_size {
+                    let target_key = opposite.get(slot) as u32;
+                    if let Some(&target_number) = table_keys.get(&target_key) {
+                        col.link_target = Some(target_number);
+                    }
                 }
             }
         }
@@ -100,16 +126,19 @@ impl ClusterTable {
         }
     }
 
+    #[inline(always)]
     fn info(&self) -> &TableSharedInfo {
         &self.shared.tables[self.table_number]
     }
 
     /// Get the cached cluster leaves of this table, walking the cluster tree
     /// only on the first access.
-    fn leaves(&self) -> crate::RealmResult<Arc<LeavesData>> {
+    #[inline]
+    fn leaves(&self) -> crate::RealmResult<&LeavesData> {
         self.info().leaves_data(&self.shared.realm)
     }
 
+    #[inline]
     fn locate<'a>(
         &self,
         leaves: &'a LeavesData,
@@ -129,53 +158,80 @@ impl ClusterTable {
         Ok((leaf, index))
     }
 
+    #[inline]
     pub(crate) fn row_count(&self) -> crate::RealmResult<usize> {
         Ok(self.leaves()?.total_rows)
     }
 
-    pub(crate) fn columns(&self) -> &[SpecColumn] {
-        &self.info().spec.columns
-    }
+    #[inline]
+    pub(crate) fn load_row(&self, row_number: usize) -> crate::RealmResult<Row<'_>> {
+        let info = self.info();
+        let leaves = info.leaves_data(&self.shared.realm)?;
+        let (leaf, index) = self.locate(leaves, row_number)?;
+        let leaf_node = NodeView::from_ref(self.shared.realm.bytes(), leaf.ref_)?;
 
-    /// Columns that contribute a named value to rows (everything except
-    /// backlinks).
-    fn value_columns(&self) -> impl Iterator<Item = &SpecColumn> {
-        self.columns()
-            .iter()
-            .filter(|c| c.col_key.column_type() != crate::cluster::column_types::BACKLINK)
-    }
-
-    pub(crate) fn column_names(&self) -> Vec<Option<&str>> {
-        self.value_columns().map(|c| c.name.as_deref()).collect()
-    }
-
-    pub(crate) fn load_row(&self, row_number: usize) -> crate::RealmResult<Vec<Value>> {
-        let leaves = self.leaves()?;
-        let (leaf, index) = self.locate(&leaves, row_number)?;
-
-        // Parse the leaf node once for the whole row, instead of once per
-        // column value.
-        let leaf_array = Array::from_ref(Arc::clone(&self.shared.realm), leaf.ref_)?;
-
-        let mut values = Vec::new();
-        for column in self.value_columns() {
-            values.push(crate::cluster::value::decode_value(
+        let value_columns = &info.value_columns;
+        let mut values = Vec::with_capacity(value_columns.len());
+        for column in value_columns {
+            values.push(Some(crate::cluster::value::decode_value(
                 &self.shared,
                 self.table_number,
-                &leaf_array,
+                leaf_node,
                 column,
                 index,
-            )?);
+            )?));
         }
-        Ok(values)
+        Ok(Row::from_schema(&info.row_schema, values, Vec::new()))
+    }
+
+    /// Load all rows in the table leaf-by-leaf. Each leaf and its per-column
+    /// arrays are parsed once for all rows in the leaf (typically up to 1000).
+    pub(crate) fn load_rows(&self) -> crate::RealmResult<Vec<Row<'_>>> {
+        let info = self.info();
+        let leaves = info.leaves_data(&self.shared.realm)?;
+        let value_columns = &info.value_columns;
+        let col_count = value_columns.len();
+        let mmap = self.shared.realm.bytes();
+
+        let mut rows = Vec::with_capacity(leaves.total_rows);
+        let mut decoders = Vec::with_capacity(col_count);
+
+        for leaf in &leaves.leaves {
+            if leaf.rows == 0 {
+                continue;
+            }
+            let leaf_node = NodeView::from_ref(mmap, leaf.ref_)?;
+            decoders.clear();
+            for column in value_columns {
+                decoders.push(LeafColumnDecoder::prepare(
+                    &self.shared,
+                    self.table_number,
+                    leaf_node,
+                    column,
+                )?);
+            }
+
+            for row_in_leaf in 0..leaf.rows {
+                let mut values = Vec::with_capacity(col_count);
+                for decoder in &decoders {
+                    values.push(Some(decoder.decode(row_in_leaf)?));
+                }
+                rows.push(Row::from_schema(&info.row_schema, values, Vec::new()));
+            }
+        }
+
+        Ok(rows)
     }
 
     pub(crate) fn column_specs(&self) -> Vec<Box<dyn Column>> {
-        self.value_columns()
-            .map(|c| {
+        self.info()
+            .value_columns
+            .iter()
+            .enumerate()
+            .map(|(value_col_idx, c)| {
                 Box::new(ClusterColumn {
                     table: ClusterTable::new(Arc::clone(&self.shared), self.table_number),
-                    slot: c.col_key.index(),
+                    value_col_idx,
                     name: c.name.clone(),
                     nullable: c.col_key.is_nullable(),
                     indexed: c.col_key.attributes() & crate::cluster::ATTR_INDEXED != 0,
@@ -189,7 +245,7 @@ impl ClusterTable {
 #[derive(Debug)]
 struct ClusterColumn {
     table: ClusterTable,
-    slot: usize,
+    value_col_idx: usize,
     name: Option<String>,
     nullable: bool,
     indexed: bool,
@@ -197,24 +253,16 @@ struct ClusterColumn {
 
 impl Column for ClusterColumn {
     fn get(&self, index: usize) -> crate::RealmResult<Value> {
-        let leaves = self.table.leaves()?;
-        let (leaf, leaf_index) = self.table.locate(&leaves, index)?;
-        let leaf_array = Array::from_ref(Arc::clone(&self.table.shared.realm), leaf.ref_)?;
-
-        let slot = self.slot;
-        let column = self
-            .table
-            .columns()
-            .iter()
-            .find(|c| c.col_key.index() == slot)
-            .ok_or_else(|| crate::RealmFileError::InvalidRealmFile {
-                reason: format!("no column with slot {slot}"),
-            })?;
+        let info = self.table.info();
+        let leaves = info.leaves_data(&self.table.shared.realm)?;
+        let (leaf, leaf_index) = self.table.locate(leaves, index)?;
+        let leaf_node = NodeView::from_ref(self.table.shared.realm.bytes(), leaf.ref_)?;
+        let column = &info.value_columns[self.value_col_idx];
 
         crate::cluster::value::decode_value(
             &self.table.shared,
             self.table.table_number,
-            &leaf_array,
+            leaf_node,
             column,
             leaf_index,
         )

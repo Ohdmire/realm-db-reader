@@ -1,8 +1,6 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use tracing::{instrument, warn};
-
 use crate::array::{Array, RealmRef};
 use crate::realm::{Realm, RealmNode};
 use crate::traits::{ArrayLike, Node, NodeWithContext};
@@ -43,7 +41,6 @@ impl NodeWithContext<()> for SmallBlobsArray {
 }
 
 impl ArrayLike<Option<Vec<u8>>> for SmallBlobsArray {
-    #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<Option<Vec<u8>>> {
         if let Some(null_array) = &self.null {
             // In the nulls array, 1 means null and 0 means a value.

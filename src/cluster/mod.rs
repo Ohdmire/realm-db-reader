@@ -27,9 +27,9 @@ use tracing::instrument;
 pub(crate) use spec::{Spec, SpecColumn};
 pub(crate) use table::ClusterTable;
 
-use crate::array::{Array, RealmRef};
-use crate::realm::Realm;
-use crate::traits::Node;
+use crate::array::RealmRef;
+use crate::realm::{NodeHeader, NodeView, Realm};
+use crate::table::row::{FastBuildHasher, RowSchema};
 
 /// The number of entries in a cluster node before it splits, as a power of two.
 /// Standard realm-core builds use `REALM_MAX_BPNODE_SIZE = 1000`, which gives a
@@ -46,27 +46,33 @@ pub(crate) struct ColKey {
 }
 
 impl ColKey {
+    #[inline(always)]
     pub(crate) fn new(value: u64) -> Self {
         Self { value }
     }
 
     /// The index of the column, used to address its slot in cluster leaves.
+    #[inline(always)]
     pub(crate) fn index(&self) -> usize {
         (self.value & 0xFFFF) as usize
     }
 
+    #[inline(always)]
     pub(crate) fn column_type(&self) -> u8 {
         ((self.value >> 16) & 0x3F) as u8
     }
 
+    #[inline(always)]
     pub(crate) fn attributes(&self) -> u8 {
         ((self.value >> 22) & 0xFF) as u8
     }
 
+    #[inline(always)]
     pub(crate) fn is_nullable(&self) -> bool {
         self.attributes() & ATTR_NULLABLE != 0
     }
 
+    #[inline(always)]
     pub(crate) fn is_list(&self) -> bool {
         self.attributes() & ATTR_LIST != 0
     }
@@ -95,7 +101,7 @@ pub(crate) mod column_types {
 }
 
 /// A single leaf in a cluster tree.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct LeafInfo {
     /// Ref to the leaf array itself.
     pub(crate) ref_: RealmRef,
@@ -106,38 +112,41 @@ pub(crate) struct LeafInfo {
     /// `Some(n)` if the leaf is in the compact form: `n` objects with default
     /// values and sequential keys `offset..offset+n`.
     pub(crate) compact: Option<usize>,
+    /// Ref to the object key array (slot 0) when `compact` is `None`.
+    pub(crate) keys_ref: Option<RealmRef>,
 }
 
 /// Walk a cluster tree and collect its leaves.
 #[instrument(level = "debug", skip(realm))]
 pub(crate) fn collect_leaves(
-    realm: &Arc<Realm>,
+    realm: &Realm,
     root: RealmRef,
 ) -> crate::RealmResult<Vec<LeafInfo>> {
     let mut leaves = Vec::new();
-    walk_node(realm, root, 0, &mut leaves)?;
+    walk_node(realm.bytes(), root, 0, &mut leaves)?;
     Ok(leaves)
 }
 
 fn walk_node(
-    realm: &Arc<Realm>,
+    mmap: &[u8],
     node_ref: RealmRef,
     offset: u64,
     leaves: &mut Vec<LeafInfo>,
 ) -> crate::RealmResult<()> {
-    let node = Array::from_ref(Arc::clone(realm), node_ref)?;
+    let node = NodeView::from_ref(mmap, node_ref)?;
 
-    if !node.node.header.is_inner_bptree() {
+    if !node.header.is_inner_bptree() {
         // A leaf. Slot 0 either refs the object key array, or holds a tagged
         // count for the compact form.
         match node.get_ref_or_tagged_value(0) {
             Some(crate::array::RefOrTaggedValue::Ref(keys_ref)) => {
-                let keys = Array::from_ref(Arc::clone(realm), keys_ref)?;
+                let keys = NodeView::from_ref(mmap, keys_ref)?;
                 leaves.push(LeafInfo {
                     ref_: node_ref,
                     offset,
                     rows: keys.size(),
                     compact: None,
+                    keys_ref: Some(keys_ref),
                 });
             }
             Some(crate::array::RefOrTaggedValue::TaggedValue(count)) => {
@@ -146,6 +155,7 @@ fn walk_node(
                     offset,
                     rows: count as usize,
                     compact: Some(count as usize),
+                    keys_ref: None,
                 });
             }
             _ => {
@@ -169,7 +179,7 @@ fn walk_node(
     };
 
     let keys = match node.get_ref(0) {
-        Some(keys_ref) => Some(Array::from_ref(Arc::clone(realm), keys_ref)?),
+        Some(keys_ref) => Some(NodeView::from_ref(mmap, keys_ref)?),
         None => None,
     };
     let child_count = node.size().saturating_sub(3);
@@ -179,12 +189,12 @@ fn walk_node(
             continue;
         };
 
-        let child_offset = match &keys {
+        let child_offset = match keys {
             Some(keys) => keys.get(child_index),
-            None => (child_index as u64) << (depth as u64 * NODE_SHIFT_FACTOR),
+            None => (child_index as u64) << (depth * NODE_SHIFT_FACTOR),
         };
 
-        walk_node(realm, child_ref, offset + child_offset, leaves)?;
+        walk_node(mmap, child_ref, offset + child_offset, leaves)?;
     }
 
     Ok(())
@@ -198,6 +208,191 @@ pub(crate) struct LeavesData {
     /// Row number of the first row of each leaf.
     pub(crate) offsets: Vec<usize>,
     pub(crate) total_rows: usize,
+}
+
+/// Entry for a single non-empty leaf in [`KeyRowIndex::PerLeaf`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyLeafEntry {
+    min_key: i64,
+    max_key: i64,
+    offset: u64,
+    row_offset: usize,
+    rows: usize,
+    /// True when keys in this leaf are contiguous (`min_key..=max_key`),
+    /// either because the leaf is compact or because `max_key - min_key == rows - 1`.
+    is_dense: bool,
+    payload_start: usize,
+    payload_len: usize,
+    width: u8,
+}
+
+/// Fast index mapping object keys to row numbers for link resolution.
+///
+/// Built in O(num_leaves) time and memory in the common case (instead of
+/// scanning every row and populating a per-row `HashMap`).
+#[derive(Debug)]
+pub(crate) enum KeyRowIndex {
+    /// Every row has `obj_key == row_number` (`0..total_rows`).
+    Identity { total_rows: usize },
+    /// Monotonic leaf key ranges; binary-searches the leaf then reads directly
+    /// from the mmap.
+    PerLeaf { leaves: Vec<KeyLeafEntry> },
+    /// Defensive fallback if leaf key ranges were ever non-monotonic.
+    Map(HashMap<i64, usize, FastBuildHasher>),
+}
+
+impl KeyRowIndex {
+    fn build(realm: &Realm, leaves_data: &LeavesData) -> crate::RealmResult<Self> {
+        if leaves_data.total_rows == 0 {
+            return Ok(Self::Identity { total_rows: 0 });
+        }
+
+        let is_identity = leaves_data
+            .leaves
+            .iter()
+            .zip(&leaves_data.offsets)
+            .all(|(leaf, &row_off)| leaf.compact.is_some() && leaf.offset == row_off as u64);
+        if is_identity {
+            return Ok(Self::Identity {
+                total_rows: leaves_data.total_rows,
+            });
+        }
+
+        let mmap = realm.bytes();
+        let mut entries = Vec::with_capacity(leaves_data.leaves.len());
+        let mut prev_max: Option<i64> = None;
+        let mut monotonic = true;
+
+        for (leaf, &row_offset) in leaves_data.leaves.iter().zip(&leaves_data.offsets) {
+            if leaf.rows == 0 {
+                continue;
+            }
+
+            let entry = if leaf.compact.is_some() {
+                let min_key = leaf.offset as i64;
+                let max_key = leaf.offset as i64 + (leaf.rows as i64 - 1);
+                KeyLeafEntry {
+                    min_key,
+                    max_key,
+                    offset: leaf.offset,
+                    row_offset,
+                    rows: leaf.rows,
+                    is_dense: true,
+                    payload_start: 0,
+                    payload_len: 0,
+                    width: 0,
+                }
+            } else {
+                let keys_ref = leaf.keys_ref.ok_or_else(|| {
+                    crate::RealmFileError::InvalidRealmFile {
+                        reason: format!("cluster leaf at {:?} has no key array", leaf.ref_),
+                    }
+                })?;
+                let key_node = NodeView::from_ref(mmap, keys_ref)?;
+                let min_key = leaf.offset as i64 + key_node.get(0) as i64;
+                let max_key = leaf.offset as i64 + key_node.get(leaf.rows - 1) as i64;
+                // Since keys within a cluster leaf are strictly increasing,
+                // `max_key - min_key == rows - 1` iff every key is `min_key + i`.
+                let is_dense = max_key - min_key == (leaf.rows as i64 - 1);
+                KeyLeafEntry {
+                    min_key,
+                    max_key,
+                    offset: leaf.offset,
+                    row_offset,
+                    rows: leaf.rows,
+                    is_dense,
+                    payload_start: keys_ref.to_offset() + NodeHeader::SIZE,
+                    payload_len: key_node.payload.len(),
+                    width: key_node.width(),
+                }
+            };
+
+            if entry.max_key < entry.min_key {
+                monotonic = false;
+                break;
+            }
+            if let Some(prev) = prev_max {
+                if entry.min_key <= prev {
+                    monotonic = false;
+                    break;
+                }
+            }
+            prev_max = Some(entry.max_key);
+            entries.push(entry);
+        }
+
+        if monotonic {
+            if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
+                if first.min_key == 0 && last.max_key == (leaves_data.total_rows as i64 - 1) {
+                    return Ok(Self::Identity {
+                        total_rows: leaves_data.total_rows,
+                    });
+                }
+            }
+            return Ok(Self::PerLeaf { leaves: entries });
+        }
+
+        // Fallback: build a fast hash map over all keys.
+        let mut map =
+            HashMap::with_capacity_and_hasher(leaves_data.total_rows, FastBuildHasher);
+        let mut row = 0usize;
+        for leaf in &leaves_data.leaves {
+            if let Some(count) = leaf.compact {
+                for i in 0..count {
+                    map.insert(leaf.offset as i64 + i as i64, row);
+                    row += 1;
+                }
+            } else if let Some(keys_ref) = leaf.keys_ref {
+                let key_node = NodeView::from_ref(mmap, keys_ref)?;
+                let width = key_node.width();
+                for i in 0..key_node.size() {
+                    let k = leaf.offset as i64
+                        + crate::utils::read_array_value(key_node.payload, width, i) as i64;
+                    map.insert(k, row);
+                    row += 1;
+                }
+            }
+        }
+        Ok(Self::Map(map))
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, mmap: &[u8], obj_key: i64) -> Option<usize> {
+        match self {
+            Self::Identity { total_rows } => {
+                if obj_key >= 0 && (obj_key as usize) < *total_rows {
+                    Some(obj_key as usize)
+                } else {
+                    None
+                }
+            }
+            Self::PerLeaf { leaves } => {
+                let pos = leaves.partition_point(|e| e.min_key <= obj_key);
+                if pos == 0 {
+                    return None;
+                }
+                let entry = &leaves[pos - 1];
+                if obj_key > entry.max_key {
+                    return None;
+                }
+                if entry.is_dense {
+                    let idx = (obj_key - entry.min_key) as usize;
+                    return Some(entry.row_offset + idx);
+                }
+                let target = obj_key as u64 - entry.offset;
+                let payload = &mmap[entry.payload_start..entry.payload_start + entry.payload_len];
+                let idx = crate::utils::lower_bound(payload, entry.width, entry.rows, target);
+                if idx < entry.rows
+                    && crate::utils::read_array_value(payload, entry.width, idx) == target
+                {
+                    Some(entry.row_offset + idx)
+                } else {
+                    None
+                }
+            }
+            Self::Map(map) => map.get(&obj_key).copied(),
+        }
+    }
 }
 
 /// Information about a table, shared between all [`ClusterTable`] instances of
@@ -215,26 +410,24 @@ pub(crate) struct TableSharedInfo {
     pub(crate) cluster_root: RealmRef,
     /// The parsed spec.
     pub(crate) spec: Spec,
-    /// Cluster slot index of link columns, mapped to the table number of the
-    /// link target. Derived from the opposite-table array (table top slot 7).
-    pub(crate) link_targets: HashMap<usize, usize>,
+    /// Pre-filtered value columns (excluding backlinks), with `link_target`
+    /// already resolved.
+    pub(crate) value_columns: Vec<SpecColumn>,
+    /// Shared row schema for all rows loaded from this table.
+    pub(crate) row_schema: Arc<RowSchema>,
     /// The cluster leaves, built on first use. Without this cache, every row
     /// access would re-walk the entire cluster tree.
-    pub(crate) leaves: OnceLock<Arc<LeavesData>>,
-    /// Object keys in row order, built on first use.
-    pub(crate) row_keys: OnceLock<Arc<Vec<i64>>>,
-    /// Reverse of [`Self::row_keys`], built on first use.
-    pub(crate) key_rows: OnceLock<Arc<HashMap<i64, usize>>>,
+    pub(crate) leaves: OnceLock<LeavesData>,
+    /// Fast `ObjKey -> row_number` index, built on first link resolution.
+    pub(crate) key_index: OnceLock<KeyRowIndex>,
 }
 
 impl TableSharedInfo {
     /// Get (or build) the cached cluster leaves for this table.
-    pub(crate) fn leaves_data(
-        &self,
-        realm: &Arc<Realm>,
-    ) -> crate::RealmResult<Arc<LeavesData>> {
+    #[inline]
+    pub(crate) fn leaves_data(&self, realm: &Realm) -> crate::RealmResult<&LeavesData> {
         if let Some(data) = self.leaves.get() {
-            return Ok(Arc::clone(data));
+            return Ok(data);
         }
 
         let leaves = collect_leaves(realm, self.cluster_root)?;
@@ -244,59 +437,25 @@ impl TableSharedInfo {
             offsets.push(total);
             total += leaf.rows;
         }
-        let data = Arc::new(LeavesData {
+        let data = LeavesData {
             leaves,
             offsets,
             total_rows: total,
-        });
-        _ = self.leaves.set(Arc::clone(&data));
-        Ok(data)
+        };
+        let _ = self.leaves.set(data);
+        Ok(self.leaves.get().unwrap())
     }
 
-    pub(crate) fn keys(&self, realm: &Arc<Realm>) -> crate::RealmResult<Arc<Vec<i64>>> {
-        if let Some(keys) = self.row_keys.get() {
-            return Ok(Arc::clone(keys));
+    #[inline]
+    pub(crate) fn key_index(&self, realm: &Realm) -> crate::RealmResult<&KeyRowIndex> {
+        if let Some(index) = self.key_index.get() {
+            return Ok(index);
         }
 
-        let mut keys = Vec::new();
-        for leaf in &self.leaves_data(realm)?.leaves {
-            if let Some(count) = leaf.compact {
-                keys.extend((0..count as i64).map(|i| leaf.offset as i64 + i));
-                continue;
-            }
-
-            let leaf_array = Array::from_ref(Arc::clone(realm), leaf.ref_)?;
-            let keys_ref = leaf_array
-                .get_ref(0)
-                .ok_or_else(|| crate::RealmFileError::InvalidRealmFile {
-                    reason: format!("cluster leaf at {:?} has no key array", leaf.ref_),
-                })?;
-            let key_array = Array::from_ref(Arc::clone(realm), keys_ref)?;
-
-            for i in 0..key_array.size() {
-                keys.push(leaf.offset as i64 + key_array.get(i) as i64);
-            }
-        }
-
-        let keys = Arc::new(keys);
-        _ = self.row_keys.set(Arc::clone(&keys));
-        Ok(keys)
-    }
-
-    pub(crate) fn key_rows(&self, realm: &Arc<Realm>) -> crate::RealmResult<Arc<HashMap<i64, usize>>> {
-        if let Some(map) = self.key_rows.get() {
-            return Ok(Arc::clone(map));
-        }
-
-        let map = self
-            .keys(realm)?
-            .iter()
-            .enumerate()
-            .map(|(row, key)| (*key, row))
-            .collect();
-        let map = Arc::new(map);
-        _ = self.key_rows.set(Arc::clone(&map));
-        Ok(map)
+        let leaves = self.leaves_data(realm)?;
+        let index = KeyRowIndex::build(realm, leaves)?;
+        let _ = self.key_index.set(index);
+        Ok(self.key_index.get().unwrap())
     }
 }
 

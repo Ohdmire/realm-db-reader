@@ -15,10 +15,13 @@ use crate::realm::Realm;
 use crate::traits::{ArrayLike, Node};
 
 /// A column within a modern table spec.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SpecColumn {
     pub(crate) name: Option<String>,
     pub(crate) col_key: ColKey,
+    /// Target table number for link / link-list columns, resolved once when
+    /// building [`crate::cluster::GroupSharedInfo`].
+    pub(crate) link_target: Option<usize>,
 }
 
 /// The spec of a modern table.
@@ -81,6 +84,7 @@ impl Spec {
             columns.push(SpecColumn {
                 name: names.get(i).cloned().flatten(),
                 col_key: ColKey::new(col_key),
+                link_target: None,
             });
         }
 

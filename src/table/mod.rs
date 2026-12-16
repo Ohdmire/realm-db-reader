@@ -1,6 +1,8 @@
 mod column;
 mod header;
-mod row;
+pub(crate) mod row;
+
+use std::sync::Arc;
 
 use tracing::{debug, instrument};
 
@@ -11,6 +13,7 @@ use crate::error::TableError;
 pub(crate) use crate::table::column::ColumnAttributes;
 use crate::table::header::TableHeader;
 pub use crate::table::row::Row;
+use crate::table::row::RowSchema;
 use crate::value::Value;
 
 /// A view into a single Realm database table.
@@ -26,6 +29,7 @@ enum TableImpl {
     /// A table in one of the pre-cluster file formats.
     Legacy {
         header: TableHeader,
+        row_schema: Arc<RowSchema>,
     },
     /// A table in one of the modern file formats, backed by a cluster tree.
     Modern {
@@ -54,9 +58,15 @@ impl Table {
         table_number: usize,
     ) -> crate::RealmResult<Self> {
         let header = TableHeader::build(header_array, &data_array)?;
+        let names = header
+            .get_columns()
+            .iter()
+            .filter_map(|c| c.name().map(str::to_owned))
+            .collect();
+        let row_schema = Arc::new(RowSchema::new(names));
 
         let result = Self {
-            inner: TableImpl::Legacy { header },
+            inner: TableImpl::Legacy { header, row_schema },
             table_number,
         };
 
@@ -91,7 +101,7 @@ impl Table {
     /// Get the column specifications for the table.
     pub fn get_column_specs(&self) -> &[Box<dyn Column>] {
         match &self.inner {
-            TableImpl::Legacy { header } => header.get_columns(),
+            TableImpl::Legacy { header, .. } => header.get_columns(),
             TableImpl::Modern { columns, .. } => columns,
         }
     }
@@ -106,10 +116,10 @@ impl Table {
     }
 
     /// Get the number of rows in the table.
-    #[instrument(level = "debug", skip(self))]
+    #[inline]
     pub fn row_count(&self) -> crate::RealmResult<usize> {
         match &self.inner {
-            TableImpl::Legacy { header } => {
+            TableImpl::Legacy { header, .. } => {
                 let first_column =
                     header
                         .get_column(0)
@@ -123,42 +133,24 @@ impl Table {
     }
 
     /// Get the row with the given number (starting from 0).
-    #[instrument(level = "debug", skip(self))]
+    #[inline]
     pub fn get_row(&self, row_number: usize) -> crate::TableResult<Row<'_>> {
-        let values = self.load_row(row_number)?;
-
-        let names: Vec<std::borrow::Cow<'_, str>> = match &self.inner {
-            TableImpl::Legacy { header } => header
-                .get_columns()
-                .iter()
-                .filter_map(|c| c.name())
-                .map(|n| std::borrow::Cow::Borrowed(n))
-                .collect(),
-            TableImpl::Modern { table, .. } => table
-                .column_names()
-                .into_iter()
-                .map(|n| std::borrow::Cow::Owned(n.unwrap_or_default().to_string()))
-                .collect(),
-        };
-
-        Ok(Row::new(values, names))
-    }
-
-    /// Load the values for the row with the given number (starting from 0).
-    #[instrument(level = "debug", skip(self))]
-    fn load_row(&self, row_number: usize) -> crate::RealmResult<Vec<Value>> {
         match &self.inner {
-            TableImpl::Legacy { header } => {
+            TableImpl::Legacy { header, row_schema } => {
                 let column_count = header.column_count();
-                let mut values = Vec::with_capacity(column_count);
+                let mut values = Vec::with_capacity(row_schema.len());
+                let mut backlinks = Vec::new();
                 for column_number in 0..column_count {
-                    tracing::info!("loading column {column_number} for row {row_number}");
-                    values.push(self.load_column(header, column_number, row_number)?);
+                    let val = self.load_column(header, column_number, row_number)?;
+                    if let Value::BackLink(bl) = val {
+                        backlinks.push(bl);
+                    } else if values.len() < row_schema.len() {
+                        values.push(Some(val));
+                    }
                 }
-
-                Ok(values)
+                Ok(Row::from_schema(row_schema, values, backlinks))
             }
-            TableImpl::Modern { table, .. } => table.load_row(row_number),
+            TableImpl::Modern { table, .. } => Ok(table.load_row(row_number)?),
         }
     }
 
@@ -221,28 +213,32 @@ impl Table {
     }
 
     /// Get all rows in the table.
-    #[instrument(level = "debug", skip(self))]
     pub fn get_rows(&self) -> crate::RealmResult<Vec<Row<'_>>> {
-        let row_count = self.row_count()?;
-        let mut rows = Vec::with_capacity(row_count);
+        match &self.inner {
+            TableImpl::Modern { table, .. } => table.load_rows(),
+            TableImpl::Legacy { .. } => {
+                let row_count = self.row_count()?;
+                let mut rows = Vec::with_capacity(row_count);
 
-        for i in 0..row_count {
-            let row = self.get_row(i).map_err(|e| match e {
-                TableError::FileError(err) => err,
-                other => RealmFileError::InvalidRealmFile {
-                    reason: other.to_string(),
-                },
-            })?;
-            rows.push(row);
+                for i in 0..row_count {
+                    let row = self.get_row(i).map_err(|e| match e {
+                        TableError::FileError(err) => err,
+                        other => RealmFileError::InvalidRealmFile {
+                            reason: other.to_string(),
+                        },
+                    })?;
+                    rows.push(row);
+                }
+
+                Ok(rows)
+            }
         }
-
-        Ok(rows)
     }
 
     /// Load the value at the specified column and row.
     ///
     /// Panics if the column or row number is out of range.
-    #[instrument(level = "debug", skip(self))]
+    #[inline]
     fn load_column(
         &self,
         header: &TableHeader,
@@ -252,13 +248,6 @@ impl Table {
         let column_spec = header
             .get_column(column_number)
             .unwrap_or_else(|| panic!("Invalid column number {column_number}"));
-        let value = column_spec.get(row_number)?;
-
-        debug!(
-            "Loaded column {column_number} at row {row_number}: {:?}",
-            value
-        );
-
-        Ok(value)
+        column_spec.get(row_number)
     }
 }

@@ -5,7 +5,6 @@ use crate::array::RealmRef;
 use crate::realm::{Realm, RealmNode};
 use crate::traits::{ArrayLike, Node, NodeWithContext};
 use std::str;
-use tracing::{debug, instrument};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ArrayStringShort {
@@ -24,7 +23,6 @@ impl NodeWithContext<()> for ArrayStringShort {
 }
 
 impl ArrayLike<Option<String>> for ArrayStringShort {
-    #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<Option<String>> {
         Ok(Self::get_static(&self.node, index).map(|s| s.to_string()))
     }
@@ -86,11 +84,9 @@ impl ArrayLike<String> for ArrayStringShort {
 }
 
 impl ArrayStringShort {
-    #[instrument(level = "debug")]
     fn get_static(node: &RealmNode, index: usize) -> Option<&str> {
         let width = node.header.width() as usize;
         if width == 0 {
-            debug!("get: width is 0, returning None");
             return None;
         }
 
@@ -99,11 +95,6 @@ impl ArrayStringShort {
         if zeroes == width {
             return None;
         }
-
-        debug!(
-            "get: index={index} width={width} zeroes={zeroes} element_data=0x{}",
-            hex::encode(element_data)
-        );
 
         // e.g. width = 4, zeroes = 1, element_data = [xx, xx, 00, 01]
         Some(unsafe { str::from_utf8_unchecked(&element_data[..width - 1 - zeroes]) })

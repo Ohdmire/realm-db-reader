@@ -16,8 +16,6 @@ use std::fmt::Debug;
 use std::ops::Add;
 use std::sync::Arc;
 
-use tracing::{debug, instrument};
-
 use crate::realm::{Realm, RealmNode};
 use crate::traits::Node;
 use crate::utils::read_array_value;
@@ -84,7 +82,7 @@ impl Node for Array {
 }
 
 impl Array {
-    #[instrument(level = "debug")]
+    #[inline]
     pub(crate) fn get(&self, index: usize) -> u64 {
         assert!(
             index < self.node.header.size as usize,
@@ -95,7 +93,7 @@ impl Array {
         self.get_direct(self.width, index)
     }
 
-    #[instrument(level = "debug")]
+    #[inline]
     pub(crate) fn get_ref(&self, index: usize) -> Option<RealmRef> {
         assert!(
             index < self.node.header.size as usize,
@@ -114,7 +112,7 @@ impl Array {
         Some(RealmRef(ref_ as usize))
     }
 
-    #[instrument(level = "debug")]
+    #[inline]
     pub(crate) fn get_ref_or_tagged_value(&self, index: usize) -> Option<RefOrTaggedValue> {
         assert!(
             index < self.node.header.size as usize,
@@ -131,7 +129,7 @@ impl Array {
         Some(RefOrTaggedValue::from_raw(value))
     }
 
-    #[instrument(level = "debug")]
+    #[inline]
     pub(crate) fn get_node<N>(&self, index: usize) -> crate::RealmResult<Option<N>>
     where
         N: Node,
@@ -140,14 +138,10 @@ impl Array {
             return Ok(None);
         };
 
-        debug!(
-            "get_node: offset={ref_:?} payload=0x{}",
-            hex::encode(self.node.payload())
-        );
-
         N::from_ref(self.node.realm.clone(), ref_).map(Some)
     }
 
+    #[inline]
     pub(crate) fn back(&self) -> u64 {
         let size = self.node.header.size as usize;
         if size == 0 {
@@ -157,11 +151,12 @@ impl Array {
         read_array_value(self.node.payload(), self.width, size - 1)
     }
 
-    #[instrument(level = "debug")]
-    fn get_direct(&self, width: u8, index: usize) -> u64 {
+    #[inline(always)]
+    fn get_direct(&self, _width: u8, index: usize) -> u64 {
         read_array_value(self.node.payload(), self.width, index)
     }
 
+    #[inline(always)]
     pub(crate) fn size(&self) -> usize {
         self.node.header.size as usize
     }

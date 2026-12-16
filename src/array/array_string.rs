@@ -1,8 +1,6 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use tracing::instrument;
-
 use crate::array::long_blobs_array::LongBlobsArray;
 use crate::array::small_blobs_array::SmallBlobsArray;
 use crate::array::{ArrayStringShort, RealmRef};
@@ -44,12 +42,10 @@ where
 }
 
 impl ArrayLike<String> for ArrayString<String> {
-    #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<String> {
         self.inner.get(index)
     }
 
-    #[instrument(level = "debug")]
     fn get_direct(
         realm: Arc<Realm>,
         ref_: RealmRef,
@@ -75,12 +71,10 @@ impl ArrayLike<String> for ArrayString<String> {
 }
 
 impl ArrayLike<Option<String>> for ArrayString<Option<String>> {
-    #[instrument(level = "debug")]
     fn get(&self, index: usize) -> crate::RealmResult<Option<String>> {
         self.inner.get(index)
     }
 
-    #[instrument(level = "debug")]
     fn get_direct(
         realm: Arc<Realm>,
         ref_: RealmRef,
@@ -111,7 +105,6 @@ where
     SmallBlobsArray: ArrayLike<T>,
     LongBlobsArray: ArrayLike<T>,
 {
-    #[instrument(level = "debug")]
     pub(crate) fn get_inner(
         header: &NodeHeader,
         realm: Arc<Realm>,

@@ -1,8 +1,6 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use tracing::instrument;
-
 use crate::Realm;
 use crate::realm::RealmNode;
 use crate::traits::{ArrayLike, Node, NodeWithContext};
@@ -29,7 +27,6 @@ impl NodeWithContext<()> for ScalarArray {
 macro_rules! impl_scalar_bytewise {
     ($scalar:ty) => {
         impl ArrayLike<$scalar> for ScalarArray {
-            #[instrument(level = "debug")]
             fn get(&self, index: usize) -> crate::RealmResult<$scalar> {
                 assert!(
                     index < self.node.header.size as usize,

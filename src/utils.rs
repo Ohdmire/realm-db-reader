@@ -6,6 +6,7 @@ use crate::{array::RealmRef, realm::Realm};
 
 /// Read a value from a Realm node payload. The width here corresponds to the
 /// width value read from the Realm node header.
+#[inline(always)]
 pub(crate) fn read_array_value(payload: &[u8], width: u8, index: usize) -> u64 {
     match width {
         0 => 0,
@@ -143,27 +144,36 @@ pub(crate) fn string_from_bytes(mut bytes: Vec<u8>) -> String {
 /// We currently use binary search. See for example
 /// http://www.tbray.org/ongoing/When/200x/2003/03/22/Binary.
 #[inline]
-pub(crate) fn lower_bound(data: &[u8], width: u8, mut size: usize, value: u64) -> usize {
-    // The binary search used here is carefully optimized. Key trick is to use a single
-    // loop controlling variable (size) instead of high/low pair, and to keep updates
-    // to size done inside the loop independent of comparisons. Further key to speed
-    // is to avoid branching inside the loop, using conditional moves instead. This
-    // provides robust performance for random searches, though predictable searches
-    // might be slightly faster if we used branches instead. The loop unrolling yields
-    // a final 5-20% speedup depending on circumstances.
+pub(crate) fn lower_bound(data: &[u8], width: u8, size: usize, value: u64) -> usize {
+    match width {
+        8 => lower_bound_specialized(size, value, |i| data[i] as u64),
+        16 => lower_bound_specialized(size, value, |i| {
+            let o = i * 2;
+            LittleEndian::read_u16(&data[o..o + 2]) as u64
+        }),
+        32 => lower_bound_specialized(size, value, |i| {
+            let o = i * 4;
+            LittleEndian::read_u32(&data[o..o + 4]) as u64
+        }),
+        64 => lower_bound_specialized(size, value, |i| {
+            let o = i * 8;
+            LittleEndian::read_u64(&data[o..o + 8])
+        }),
+        _ => lower_bound_specialized(size, value, |i| read_array_value(data, width, i)),
+    }
+}
 
+#[inline(always)]
+fn lower_bound_specialized<F: Fn(usize) -> u64>(mut size: usize, value: u64, get: F) -> usize {
     let mut low = 0;
 
     while size >= 8 {
-        // The following code (at X, Y and Z) is 3 times manually unrolled instances of (A) below.
-        // These code blocks must be kept in sync. Meassurements indicate 3 times unrolling to give
-        // the best performance. See (A) for comments on the loop body.
         // (X)
         let mut half = size / 2;
         let mut other_half = size - half;
         let mut probe = low + half;
         let mut other_low = low + other_half;
-        let mut v = read_array_value(data, width, probe);
+        let mut v = get(probe);
         size = half;
         low = if v < value { other_low } else { low };
 
@@ -172,7 +182,7 @@ pub(crate) fn lower_bound(data: &[u8], width: u8, mut size: usize, value: u64) -
         other_half = size - half;
         probe = low + half;
         other_low = low + other_half;
-        v = read_array_value(data, width, probe);
+        v = get(probe);
         size = half;
         low = if v < value { other_low } else { low };
 
@@ -181,45 +191,17 @@ pub(crate) fn lower_bound(data: &[u8], width: u8, mut size: usize, value: u64) -
         other_half = size - half;
         probe = low + half;
         other_low = low + other_half;
-        v = read_array_value(data, width, probe);
+        v = get(probe);
         size = half;
         low = if v < value { other_low } else { low };
     }
     while size > 0 {
-        // (A)
-        // To understand the idea in this code, please note that
-        // for performance, computation of size for the next iteration
-        // MUST be INDEPENDENT of the conditional. This allows the
-        // processor to unroll the loop as fast as possible, and it
-        // minimizes the length of dependence chains leading up to branches.
-        // Making the unfolding of the loop independent of the data being
-        // searched, also minimizes the delays incurred by branch
-        // mispredictions, because they can be determined earlier
-        // and the speculation corrected earlier.
-
-        // Counterintuitive:
-        // To make size independent of data, we cannot always split the
-        // range at the theoretical optimal point. When we determine that
-        // the key is larger than the probe at some index K, and prepare
-        // to search the upper part of the range, you would normally start
-        // the search at the next index, K+1, to get the shortest range.
-        // We can only do this when splitting a range with odd number of entries.
-        // If there is an even number of entries we search from K instead of K+1.
-        // This potentially leads to redundant comparisons, but in practice we
-        // gain more performance by making the changes to size predictable.
-
-        // if size is even, half and other_half are the same.
-        // if size is odd, half is one less than other_half.
         let half = size / 2;
         let other_half = size - half;
         let probe = low + half;
         let other_low = low + other_half;
-        let v = read_array_value(data, width, probe);
+        let v = get(probe);
         size = half;
-        // for max performance, the line below should compile into a conditional
-        // move instruction. Not all compilers do this. To maximize chance
-        // of succes, no computation should be done in the branches of the
-        // conditional.
         low = if v < value { other_low } else { low };
     }
 

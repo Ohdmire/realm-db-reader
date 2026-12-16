@@ -104,6 +104,7 @@ impl NodeHeader {
     /// Returns an error if the buffer is too small.
     ///
     /// Panics if the checksum is invalid.
+    #[inline(always)]
     pub(crate) fn parse(buf: &[u8]) -> crate::RealmResult<Self> {
         if buf.len() < Self::SIZE {
             return Err(RealmFileError::InvalidRealmFile {
@@ -125,11 +126,13 @@ impl NodeHeader {
     }
 
     /// Returns true if the node is an inner B+Tree node.
+    #[inline(always)]
     pub(crate) fn is_inner_bptree(&self) -> bool {
         self.flags & 0x80 != 0
     }
 
     /// Returns true if the node has references.
+    #[inline(always)]
     pub(crate) fn has_refs(&self) -> bool {
         self.flags & 0x40 != 0
     }
@@ -137,20 +140,22 @@ impl NodeHeader {
     /// Returns true if the context flag is set.
     ///
     /// The meaning of this value varies by context.
+    #[inline(always)]
     pub(crate) fn context_flag(&self) -> bool {
         self.flags & 0x20 != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn width_scheme(&self) -> u8 {
         (self.flags & 0x18) >> 3
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn width(&self) -> u8 {
         (1 << (self.flags & 0x07)) >> 1
     }
 
+    #[inline(always)]
     pub(crate) fn payload_len(&self) -> usize {
         let width = self.width() as u32;
         let num_bytes = match self.width_scheme() {
@@ -220,6 +225,12 @@ impl Realm {
         Ok(Realm { mmap, hdr })
     }
 
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.mmap
+    }
+
+    #[inline(always)]
     pub(crate) fn slice(&self, ref_: RealmRef, len: usize) -> &[u8] {
         let o = ref_.to_offset();
         if o + len > self.mmap.len() {
@@ -228,11 +239,13 @@ impl Realm {
         &self.mmap[o..o + len]
     }
 
+    #[inline(always)]
     pub(crate) fn payload(&self, ref_: RealmRef, payload_len: usize) -> &[u8] {
         let payload_offset = ref_ + NodeHeader::SIZE;
         self.slice(payload_offset, payload_len)
     }
 
+    #[inline(always)]
     pub(crate) fn header(&self, ref_: RealmRef) -> crate::RealmResult<NodeHeader> {
         let bytes = self.slice(ref_, NodeHeader::SIZE);
         NodeHeader::parse(bytes)
@@ -301,8 +314,97 @@ impl Node for RealmNode {
 }
 
 impl RealmNode {
+    #[inline(always)]
     pub(crate) fn payload(&self) -> &[u8] {
         self.realm.payload(self.ref_, self.cached_payload_len)
+    }
+}
+
+/// Zero-copy borrowed view of a Realm node backed directly by the mmap slice.
+/// Avoids `Arc<Realm>` cloning and atomic reference-counting in hot loops.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeView<'a> {
+    pub(crate) mmap: &'a [u8],
+    pub(crate) header: NodeHeader,
+    pub(crate) payload: &'a [u8],
+}
+
+impl<'a> NodeView<'a> {
+    #[inline(always)]
+    pub(crate) fn from_ref(mmap: &'a [u8], ref_: RealmRef) -> crate::RealmResult<Self> {
+        let offset = ref_.to_offset();
+        let hdr_end = offset.checked_add(NodeHeader::SIZE).ok_or_else(|| {
+            RealmFileError::InvalidRealmFile {
+                reason: format!("node offset 0x{offset:X} overflow"),
+            }
+        })?;
+        if hdr_end > mmap.len() {
+            return Err(RealmFileError::InvalidRealmFile {
+                reason: format!("node offset 0x{offset:X} outside file"),
+            });
+        }
+        let header = NodeHeader::parse(&mmap[offset..hdr_end])?;
+        let payload_len = header.payload_len();
+        let payload_end = hdr_end.checked_add(payload_len).ok_or_else(|| {
+            RealmFileError::InvalidRealmFile {
+                reason: format!("node payload at 0x{offset:X} overflow"),
+            }
+        })?;
+        if payload_end > mmap.len() {
+            return Err(RealmFileError::InvalidRealmFile {
+                reason: format!("node payload at 0x{offset:X} outside file"),
+            });
+        }
+        Ok(Self {
+            mmap,
+            header,
+            payload: &mmap[hdr_end..payload_end],
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn size(&self) -> usize {
+        self.header.size as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn width(&self) -> u8 {
+        self.header.width()
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> u64 {
+        debug_assert!(index < self.size());
+        crate::utils::read_array_value(self.payload, self.header.width(), index)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_ref(&self, index: usize) -> Option<RealmRef> {
+        let ref_ = self.get(index);
+        if ref_ == 0 {
+            return None;
+        }
+        Some(RealmRef::new(ref_ as usize))
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_ref_or_tagged_value(
+        &self,
+        index: usize,
+    ) -> Option<crate::array::RefOrTaggedValue> {
+        let value = self.get(index);
+        if value == 0 {
+            return None;
+        }
+        Some(crate::array::RefOrTaggedValue::from_raw(value))
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_node(&self, index: usize) -> crate::RealmResult<Option<NodeView<'a>>> {
+        match self.get_ref(index) {
+            Some(ref_) => NodeView::from_ref(self.mmap, ref_).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
